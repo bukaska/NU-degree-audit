@@ -18,10 +18,10 @@ app = Flask(__name__)
 app.secret_key = "degree-audit-dev"  # used for flash messages only
 
 MAJOR_REQUIREMENTS = {
-    "Biological Sciences": Path("Biological sciences.csv"),
-    "Political Science and International Relations": Path("Political science and internation relations.csv"),
-    "Mathematics": Path("Mathematics.csv"),
-    "Medical Sciences": Path("Medical sciences.csv"),
+    "Biological Sciences": Path("requirements/Biological sciences.csv"),
+    "Political Science and International Relations": Path("requirements/Political science and internation relations.csv"),
+    "Mathematics": Path("requirements/Mathematics.csv"),
+    "Medical Sciences": Path("requirements/Medical sciences.csv"),
 }
 
 

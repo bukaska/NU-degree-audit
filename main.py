@@ -27,7 +27,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--requirements",
-        default="Biological sciences - Sheet1-4.csv",
+        default="requirements/Biological sciences.csv",
         help="Path to degree requirements CSV for audit mode.",
     )
     parser.add_argument(
