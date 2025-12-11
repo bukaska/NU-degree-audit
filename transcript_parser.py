@@ -8,9 +8,11 @@ from typing import Dict, List, Optional, Tuple
 from pypdf import PdfReader
 
 SEMESTER_HEADER_RE = re.compile(r"^(Fall|Spring|Summer|Winter)\s+\d{4}$")
-COURSE_CODE_RE = re.compile(r"^([A-Z]{2,4}\s*\d{3}[A-Z]?)(?:/[A-Z]{2,4}\s*\d{3}[A-Z]?)*\b")
+COURSE_CODE_RE = re.compile(
+    r"^([A-Z]{2,4}\s*\d{3}[A-Z]?(?:[-/][A-Z])?)(?:/[A-Z]{2,4}\s*\d{3}[A-Z]?(?:[-/][A-Z])?)*\b"
+)
 COURSE_RE = re.compile(
-    r"^([A-Z]{2,4}\s*\d{3}[A-Z]?(?:/[A-Z]{2,4}\s*\d{3}[A-Z]?)*?)\s+"
+    r"^([A-Z]{2,4}\s*\d{3}[A-Z]?(?:[-/][A-Z])?(?:/[A-Z]{2,4}\s*\d{3}[A-Z]?(?:[-/][A-Z])?)*?)\s+"
     r"(.*?)\s+"
     r"((?:PASS|FAIL)|[A-Z]{1,3}[+-]?\*{0,2})\s+"
     r"(\d+(?:\.\d+)?)\s+"

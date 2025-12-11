@@ -11,25 +11,23 @@ from degree_audit import (
     audit_transcript,
     load_requirements,
     format_credit,
+    compute_credit_summary,
+    discover_requirements_by_year,
+    requirement_for_major_year,
 )
 from transcript_parser import parse_transcript
 
 app = Flask(__name__)
 app.secret_key = "degree-audit-dev"  # used for flash messages only
 
-MAJOR_REQUIREMENTS = {
-    "Biological Sciences": Path("requirements/Biological sciences.csv"),
-    "Political Science and International Relations": Path("requirements/Political science and internation relations.csv"),
-    "Mathematics": Path("requirements/Mathematics.csv"),
-    "Medical Sciences": Path("requirements/Medical sciences.csv"),
-}
+REQUIREMENTS_BY_YEAR = discover_requirements_by_year()
 
 
-def requirement_for_major(major: str) -> Path | None:
-    return MAJOR_REQUIREMENTS.get(major)
+def _default_year() -> str:
+    return sorted(REQUIREMENTS_BY_YEAR.keys())[-1] if REQUIREMENTS_BY_YEAR else ""
 
 
-def render_form(results=None, csv_payload=None, selected_major=None):
+def render_form(results=None, csv_payload=None, selected_major=None, summary=None, selected_year=None):
     template = """
     <!doctype html>
     <html>
@@ -69,6 +67,14 @@ def render_form(results=None, csv_payload=None, selected_major=None):
         {% endwith %}
         <form class="upload" method="post" action="{{ url_for('run_audit') }}" enctype="multipart/form-data">
           <div>
+            <label>Admission year</label>
+            <select name="year" required>
+              {% for year in years %}
+                <option value="{{ year }}" {% if year == selected_year %}selected{% endif %}>{{ year }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
             <label>Major</label>
             <select name="major" required>
               {% for major in majors %}
@@ -87,6 +93,14 @@ def render_form(results=None, csv_payload=None, selected_major=None):
 
         {% if results %}
           <h3>Audit Results</h3>
+          {% if summary %}
+            <div>
+              <strong>Credits taken:</strong> {{ summary.total_taken }} |
+              <strong>Required by plan:</strong> {{ summary.total_required }} |
+              <strong>Applied to plan:</strong> {{ summary.total_applied }} |
+              <strong>Remaining:</strong> {{ summary.total_remaining }}
+            </div>
+          {% endif %}
           <form method="post" action="{{ url_for('download') }}">
             <input type="hidden" name="data" value="{{ csv_payload }}">
             <input type="hidden" name="filename" value="audit_results.csv">
@@ -126,15 +140,52 @@ def render_form(results=None, csv_payload=None, selected_major=None):
           </table>
         {% endif %}
       </div>
+      <script>
+        const majorsByYear = {{ majors_by_year | tojson }};
+        const yearSelect = document.querySelector('select[name="year"]');
+        const majorSelect = document.querySelector('select[name="major"]');
+        const initialMajor = {{ (selected_major or "") | tojson }};
+
+        const populateMajors = (year, preset) => {
+          const majors = majorsByYear[year] || [];
+          majorSelect.innerHTML = "";
+          majors.forEach((m, idx) => {
+            const opt = document.createElement("option");
+            opt.value = m;
+            opt.textContent = m;
+            if ((preset && m === preset) || (!preset && idx === 0)) {
+              opt.selected = true;
+            }
+            majorSelect.appendChild(opt);
+          });
+        };
+
+        populateMajors(yearSelect.value, initialMajor);
+        yearSelect.addEventListener("change", () => {
+          populateMajors(yearSelect.value, null);
+        });
+      </script>
     </body>
     </html>
     """
+    years = list(REQUIREMENTS_BY_YEAR.keys())
+    selected_year = selected_year or _default_year()
+    majors = list(REQUIREMENTS_BY_YEAR.get(selected_year, {}).keys())
+    if not majors and years:
+        selected_year = _default_year()
+        majors = list(REQUIREMENTS_BY_YEAR.get(selected_year, {}).keys())
+    if not selected_major and majors:
+        selected_major = majors[0]
     return render_template_string(
         template,
-        majors=list(MAJOR_REQUIREMENTS.keys()),
+        majors=majors,
         results=results,
         csv_payload=csv_payload,
-        selected_major=selected_major or list(MAJOR_REQUIREMENTS.keys())[0],
+        selected_major=selected_major or (majors[0] if majors else ""),
+        summary=summary,
+        years=years,
+        selected_year=selected_year,
+        majors_by_year={y: list(ms.keys()) for y, ms in REQUIREMENTS_BY_YEAR.items()},
     )
 
 
@@ -146,30 +197,41 @@ def index():
 @app.route("/audit", methods=["POST"])
 def run_audit():
     selected_major = request.form.get("major", "").strip()
-    req_path = requirement_for_major(selected_major or "")
+    selected_year = request.form.get("year", "").strip() or _default_year()
+    req_path = requirement_for_major_year(selected_major or "", selected_year, REQUIREMENTS_BY_YEAR)
     expected_major = selected_major or (req_path.stem if req_path else "")
     file = request.files.get("transcript")
 
     if not req_path or not req_path.exists():
-        flash("Selected major requirements file was not found.")
-        return render_form(selected_major=selected_major)
+        flash("Selected major requirements file was not found for that admission year.")
+        return render_form(selected_major=selected_major, selected_year=selected_year)
     if not file or not file.filename:
         flash("Please choose a transcript PDF to upload.")
-        return render_form(selected_major=selected_major)
+        return render_form(selected_major=selected_major, selected_year=selected_year)
 
     temp_pdf = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
     try:
         file.save(temp_pdf.name)
         transcript = parse_transcript(Path(temp_pdf.name))
-        reqs = load_requirements(req_path)
+        has_transfer_credit = any(
+            (c.grade or "").strip().upper().replace("*", "") == "TC"
+            for sem in transcript.semesters
+            for c in sem.courses
+        )
+        if has_transfer_credit:
+            flash("Transfer credit detected. Degree audit results may be incomplete.")
+        reqs = load_requirements(
+            req_path, special_dir=Path("requirements/additional_tables"), admission_year=selected_year
+        )
         audit_results = audit_transcript(transcript, reqs, expected_major=expected_major)
+        summary = compute_credit_summary(transcript, reqs, audit_results)
     except Exception as exc:  # noqa: BLE001
         flash(f"Error while processing: {exc}")
-        return render_form(selected_major=selected_major)
+        return render_form(selected_major=selected_major, selected_year=selected_year)
     finally:
         Path(temp_pdf.name).unlink(missing_ok=True)
 
-    csv_data = audit_results_to_csv_string(audit_results)
+    csv_data = audit_results_to_csv_string(audit_results, summary=summary)
     b64_csv = base64.b64encode(csv_data.encode("utf-8")).decode("ascii")
 
     status_order = {"Satisfied": 0, "Pending": 1}
@@ -195,6 +257,8 @@ def run_audit():
         results=table_rows,
         csv_payload=b64_csv,
         selected_major=selected_major,
+        summary=summary,
+        selected_year=selected_year,
     )
 
 

@@ -8,7 +8,20 @@ from transcript_parser import (
     transcript_courses_rows,
     transcript_to_dict,
 )
-from degree_audit import audit_transcript, load_requirements, write_audit_csv
+from degree_audit import (
+    audit_transcript,
+    load_requirements,
+    write_audit_csv,
+    compute_credit_summary,
+    discover_requirements_by_year,
+    requirement_for_major_year,
+)
+
+
+REQ_CATALOG = discover_requirements_by_year()
+DEFAULT_YEAR = sorted(REQ_CATALOG.keys())[-1] if REQ_CATALOG else ""
+DEFAULT_MAJOR_NAME = next(iter(REQ_CATALOG.get(DEFAULT_YEAR, {})), "")
+DEFAULT_REQ_PATH = REQ_CATALOG.get(DEFAULT_YEAR, {}).get(DEFAULT_MAJOR_NAME)
 
 
 def main() -> None:
@@ -27,17 +40,29 @@ def main() -> None:
     )
     parser.add_argument(
         "--requirements",
-        default="requirements/Biological sciences.csv",
-        help="Path to degree requirements CSV for audit mode.",
+        help="Path to degree requirements CSV for audit mode. If omitted, selects by --major and --year.",
+    )
+    parser.add_argument(
+        "--year",
+        default=DEFAULT_YEAR,
+        help="Admission year used to pick the requirement table (audit mode). Ignored if --requirements is set.",
     )
     parser.add_argument(
         "--major",
-        default="Biological Sciences",
-        help="Expected major name to validate against transcript metadata (audit mode).",
+        default=DEFAULT_MAJOR_NAME,
+        help="Major name to choose requirements (audit mode). Ignored if --requirements is set.",
     )
     args = parser.parse_args()
 
     transcript = parse_transcript(Path(args.pdf))
+    has_transfer_credit = any(
+        (c.grade or "").strip().upper().replace("*", "") == "TC"
+        for sem in transcript.semesters
+        for c in sem.courses
+    )
+    if has_transfer_credit:
+        print("Warning: Transfer credit detected. Degree audit results may be incomplete.", file=sys.stderr)
+
     if args.format == "json":
         payload = json.dumps(transcript_to_dict(transcript), indent=2, ensure_ascii=False)
         if args.output:
@@ -75,10 +100,19 @@ def main() -> None:
         return
 
     # Audit mode
-    reqs = load_requirements(Path(args.requirements))
+    req_path: Path | None = Path(args.requirements) if args.requirements else None
+    if req_path is None:
+        req_path = requirement_for_major_year(args.major, args.year, REQ_CATALOG)
+    if not req_path or not Path(req_path).exists():
+        print("Could not locate requirements CSV for the given major/year. Provide --requirements to override.", file=sys.stderr)
+        sys.exit(1)
+
+    reqs = load_requirements(Path(req_path), special_dir=Path("requirements/additional_tables"), admission_year=args.year)
     results = audit_transcript(transcript, reqs, expected_major=args.major)
-    out_path = Path(args.output or "audit_results1.csv")
-    write_audit_csv(results, out_path)
+    summary = compute_credit_summary(transcript, reqs, results)
+    default_out = f"audit_results_{args.year or 'plan'}.csv"
+    out_path = Path(args.output or default_out)
+    write_audit_csv(results, out_path, summary=summary)
     if not args.output:
         print(f"Wrote audit CSV to {out_path}")
 

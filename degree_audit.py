@@ -24,6 +24,7 @@ GRADE_ORDER = [
     "A",
 ]
 GRADE_RANK = {g: i for i, g in enumerate(GRADE_ORDER)}
+NON_APPLICABLE_GRADES = {"AU", "AW", "I", "IP", "W"}
 
 
 @dataclass
@@ -35,7 +36,8 @@ class Requirement:
     min_grade: str
     comments: str
     options: List[str]
-    except_list: str
+    must_haves: List[str]
+    excepts: List[str]
 
 
 @dataclass
@@ -48,12 +50,71 @@ class RequirementResult:
     note: str
 
 
+def _normalize_major_name(stem: str) -> str:
+    prefix = "Degree audit requirments for all majors - "
+    if stem.startswith(prefix):
+        stem = stem[len(prefix) :]
+    stem = stem.split("__", 1)[0]
+    return stem.replace("_", " ").strip()
+
+
+def _extract_year_from_stem(stem: str) -> Optional[str]:
+    m = re.search(r"__(\d{4})$", stem)
+    return m.group(1) if m else None
+
+
+def discover_requirements_by_year(base: Path = Path("requirements")) -> Dict[str, Dict[str, Path]]:
+    """Return mapping of admission year -> {major name -> CSV path}."""
+    majors_by_year: Dict[str, Dict[str, Path]] = {}
+
+    def _add(path: Path, year: str) -> None:
+        major = _normalize_major_name(path.stem)
+        if not major:
+            return
+        majors_by_year.setdefault(year, {})
+        majors_by_year[year][major] = path
+
+    if not base.exists():
+        return majors_by_year
+
+    for entry in base.iterdir():
+        if entry.is_dir() and re.fullmatch(r"\d{4}", entry.name):
+            for csv_path in entry.glob("*.csv"):
+                _add(csv_path, entry.name)
+
+    # Legacy fallback: top-level CSVs named with __YEAR suffix.
+    for csv_path in base.glob("*.csv"):
+        year = _extract_year_from_stem(csv_path.stem)
+        if not year:
+            continue
+        _add(csv_path, year)
+
+    return {
+        year: dict(sorted(majors.items(), key=lambda item: item[0].lower()))
+        for year, majors in sorted(majors_by_year.items(), key=lambda item: item[0])
+    }
+
+
+def requirement_for_major_year(
+    major: str, year: str, catalog: Dict[str, Dict[str, Path]] | None = None
+) -> Path | None:
+    data = catalog or discover_requirements_by_year()
+    return data.get(year, {}).get(major)
+
+
 def normalize_grade(grade: str) -> str:
     cleaned = grade.strip().upper()
+    cleaned = cleaned.replace("*", "")
+    if cleaned in NON_APPLICABLE_GRADES:
+        return cleaned
     if cleaned in {"PASS", "FAIL", "P", "F"}:
         return "PASS" if cleaned in {"PASS", "P"} else "FAIL"
     cleaned = re.sub(r"[^A-Z+-]", "", cleaned)
     return cleaned or grade.upper()
+
+
+def is_non_applicable_grade(grade: str) -> bool:
+    return normalize_grade(grade) in NON_APPLICABLE_GRADES
 
 
 def format_credit(value) -> str:
@@ -69,9 +130,35 @@ def format_credit(value) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+def compute_credit_summary(
+    transcript: Transcript, requirements: List[Requirement], results: Iterable[RequirementResult]
+) -> Dict[str, str]:
+    total_required = sum(req.credits_need for req in requirements)
+    total_applied = sum(res.credits_applied for res in results)
+    total_remaining = max(total_required - total_applied, 0.0)
+    if transcript.overall_credits_earned is not None:
+        total_taken = transcript.overall_credits_earned
+    else:
+        total_taken = sum(
+            course.credits
+            for sem in transcript.semesters
+            for course in sem.courses
+            if not is_non_applicable_grade(course.grade)
+        )
+    return {
+        "total_required": format_credit(total_required),
+        "total_applied": format_credit(total_applied),
+        "total_remaining": format_credit(total_remaining),
+        "total_taken": format_credit(total_taken),
+    }
+
+
 def grade_meets(grade: str, min_grade: str) -> bool:
     g = normalize_grade(grade)
     req = normalize_grade(min_grade or "D")
+
+    if g in NON_APPLICABLE_GRADES:
+        return False
 
     # Handle PASS/FAIL semantics.
     if g == "PASS":
@@ -90,8 +177,86 @@ def grade_meets(grade: str, min_grade: str) -> bool:
     return GRADE_RANK[g] >= GRADE_RANK[req]
 
 
-def load_requirements(path: Path) -> List[Requirement]:
+def _column_sort_key(col: str) -> int:
+    digits = "".join(filter(str.isdigit, col))
+    return int(digits) if digits else 0
+
+
+def load_special_requirements(
+    folder: Path | Sequence[Path] | None = None, *, year: str | None = None
+) -> Dict[str, List[str]]:
+    """Load special requirement tables (e.g., Soc/Hum electives) into a name->values mapping."""
+    mapping: Dict[str, List[str]] = {}
+    base_paths: List[Path] = []
+    if folder is None:
+        base_paths = [Path("requirements/additional_tables"), Path("requirements/special_reqs")]
+    elif isinstance(folder, Path):
+        base_paths = [folder]
+    elif isinstance(folder, (str, bytes)):
+        base_paths = [Path(folder)]
+    else:
+        base_paths = [Path(p) for p in folder]
+
+    search_paths: List[Path] = []
+    for base in base_paths:
+        if year:
+            search_paths.append(base / str(year))
+        search_paths.append(base)
+
+    seen_dirs = set()
+    for directory in search_paths:
+        if not directory.exists() or directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        for file in directory.glob("*.csv"):
+            try:
+                with file.open(newline="", encoding="utf-8-sig") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        for col, raw_val in row.items():
+                            if not col:
+                                continue
+                            val = (raw_val or "").strip()
+                            if not val:
+                                continue
+                            key = col.strip().upper()
+                            mapping.setdefault(key, [])
+                            val_clean = val.upper()
+                            if val_clean not in mapping[key]:
+                                mapping[key].append(val_clean)
+            except Exception:
+                continue
+    return mapping
+
+
+def load_requirements(path: Path, special_dir: Path | None = None, *, admission_year: str | None = None) -> List[Requirement]:
     rows: List[Requirement] = []
+    special_map = load_special_requirements(
+        special_dir or Path("requirements/additional_tables"), year=admission_year
+    )
+
+    def expand_special(cell: str) -> List[str]:
+        token = (cell or "").strip()
+        if not token:
+            return []
+        key = token.upper()
+        if key in special_map:
+            return special_map[key]
+        if " " in token:
+            prefix, remainder = token.split(" ", 1)
+            pref_up = prefix.upper()
+            remainder = remainder.strip().upper()
+            if pref_up in special_map and remainder:
+                expanded = [f"{val} {remainder}".strip() for val in special_map[pref_up]]
+                return expanded
+        return [token]
+
+    def option_value(cell: str) -> str:
+        expanded = expand_special(cell)
+        if not expanded:
+            return ""
+        return " / ".join(expanded)
+
     with path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         for raw in reader:
@@ -100,8 +265,29 @@ def load_requirements(path: Path) -> List[Requirement]:
             if not course_code:
                 continue
             option_cols = [k for k in raw.keys() if k and k.lower().startswith("option")]
-            option_cols.sort(key=lambda c: int("".join(filter(str.isdigit, c)) or 0))
-            options = [(raw.get(col) or "").strip() for col in option_cols if (raw.get(col) or "").strip()]
+            option_cols.sort(key=_column_sort_key)
+            options: List[str] = []
+            for col in option_cols:
+                val = option_value(raw.get(col) or "")
+                if val:
+                    options.append(val)
+
+            must_cols = [k for k in raw.keys() if k and k.lower().startswith("must have option")]
+            must_cols.sort(key=_column_sort_key)
+            must_haves: List[str] = []
+            for col in must_cols:
+                for val in expand_special(raw.get(col) or ""):
+                    if val:
+                        must_haves.append(val)
+
+            except_cols = [k for k in raw.keys() if k and k.lower().startswith("except")]
+            except_cols.sort(key=_column_sort_key)
+            excepts: List[str] = []
+            for col in except_cols:
+                for val in expand_special(raw.get(col) or ""):
+                    if val:
+                        excepts.extend([v.strip() for v in val.split(",") if v.strip()])
+
             rows.append(
                 Requirement(
                     course_id=(lowered.get("course_id") or "").strip(),
@@ -111,30 +297,64 @@ def load_requirements(path: Path) -> List[Requirement]:
                     min_grade=(lowered.get("grade") or "D").strip(),
                     comments=(lowered.get("comments") or "").strip(),
                     options=options,
-                    except_list=(lowered.get("except") or "").strip(),
+                    must_haves=must_haves,
+                    excepts=excepts,
                 )
             )
     return rows
 
 
 def _normalized_code(code: str) -> str:
-    return re.sub(r"\s+", " ", code.strip().upper())
+    cleaned = re.sub(r"\s+", " ", code.strip().upper())
+    # Allow trailing dash/slash suffix like "NUR 213/C" by flattening to "NUR 213C".
+    cleaned = re.sub(r"([0-9X]{3})\s*[-/]\s*([A-Z])$", r"\1\2", cleaned)
+    return cleaned
 
 
 def _parse_course_parts(code: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Return (dept, number, suffix) or (None, None, None) if it doesn't look like a code."""
-    m = re.match(r"^([A-Z]+)\s*(\d{3}|XXX|X{3}|[0-9]XX)\s*([A-Z]*)$", _normalized_code(code))
+    m = re.match(r"^([A-Z]+)\s*([0-9X]{3})\s*([A-Z]*)$", _normalized_code(code))
     if not m:
         return None, None, None
     return m.group(1), m.group(2), m.group(3)
 
 
+def _parse_range_pattern(pattern: str) -> Optional[Tuple[str, str, str]]:
+    """Parse patterns like 'ANT X00-ANT X29' -> (dept, start_num, end_num)."""
+    m = re.match(r"^\s*([A-Z]+)\s*([0-9X]{3})\s*-\s*([A-Z]+)\s*([0-9X]{3})\s*$", pattern.upper())
+    if not m:
+        return None
+    if m.group(1) != m.group(3):
+        return None
+    return m.group(1), m.group(2), m.group(4)
+
+
+def _pattern_aliases(pattern: str) -> List[str]:
+    return [p.strip() for p in (pattern or "").split("/") if p and p.strip()]
+
+
 def course_matches_pattern(course_code: str, pattern: str) -> bool:
+    rng = _parse_range_pattern(pattern)
+    if rng:
+        dept, start_num, end_num = rng
+        start_min = int(start_num.replace("X", "0"))
+        end_max = int(end_num.replace("X", "9"))
+        for part in course_code.split("/"):
+            course_dept, course_num, _ = _parse_course_parts(part.strip())
+            if course_dept != dept or not course_num or not course_num.isdigit():
+                continue
+            num_val = int(course_num)
+            if start_min <= num_val <= end_max:
+                return True
+        return False
+
     pat_dept, pat_num, pat_suffix = _parse_course_parts(pattern)
     if not pat_dept or not pat_num:
         return False
     if pat_dept == "ANY":
         return True
+
+    num_regex = "".join(r"\d" if ch == "X" else ch for ch in pat_num)
 
     for part in course_code.split("/"):
         course_dept, course_num, course_suffix = _parse_course_parts(part.strip())
@@ -142,27 +362,13 @@ def course_matches_pattern(course_code: str, pattern: str) -> bool:
             continue
         if course_dept != pat_dept:
             continue
-
-        # Exact numeric course
-        if pat_num.isdigit() and len(pat_num) == 3:
-            if course_num != pat_num:
-                continue
-            if pat_suffix:
-                if course_suffix == pat_suffix:
-                    return True
-            else:
-                if course_suffix == pat_suffix or not course_suffix:
-                    return True
+        if not re.fullmatch(num_regex, course_num):
             continue
-
-        # Department-wide buckets
-        if pat_num in {"XXX", "X{3}"}:
-            return True
-
-        # Level buckets like 3XX / 4XX
-        if pat_num.endswith("XX") and pat_num[0].isdigit():
-            level = int(pat_num[0])
-            if course_num and course_num.isdigit() and int(course_num[0]) == level:
+        if pat_suffix:
+            if course_suffix == pat_suffix:
+                return True
+        else:
+            if course_suffix == pat_suffix or not course_suffix:
                 return True
 
     return False
@@ -179,17 +385,25 @@ def _candidate_courses(
     blocked_indices: set,
     pattern: str,
     min_grade: str,
+    excluded_patterns: Sequence[str],
     prefer_latest: bool = True,
 ) -> List[int]:
     candidates: List[int] = []
+    aliases = _pattern_aliases(pattern) or [pattern]
     for idx, course in enumerate(courses):
         if idx in blocked_indices:
             continue
         if remaining[idx] <= 0:
             continue
+        if is_non_applicable_grade(course.grade):
+            continue
         if not grade_meets(course.grade, min_grade):
             continue
-        if course_matches_pattern(course.code, pattern):
+        if excluded_patterns and any(
+            course_matches_pattern(course.code, alias) for ex_pat in excluded_patterns for alias in _pattern_aliases(ex_pat)
+        ):
+            continue
+        if any(course_matches_pattern(course.code, alias) for alias in aliases):
             candidates.append(idx)
     candidates.sort(reverse=prefer_latest)
     return candidates
@@ -202,6 +416,7 @@ def _match_group(
     patterns: Sequence[str],
     credits_needed: float,
     min_grade: str,
+    excluded_patterns: Sequence[str],
 ) -> Tuple[bool, List[Tuple[int, float]], float, str]:
     """Try to satisfy an AND-group of patterns, consuming courses if successful."""
     temp_used: List[Tuple[int, float]] = []
@@ -221,6 +436,7 @@ def _match_group(
             used_indices,
             pat,
             min_grade,
+            excluded_patterns,
             prefer_latest=not pat.strip().upper().startswith("ANY"),
         )
         for idx in candidates:
@@ -247,6 +463,7 @@ def _match_group(
                 used_indices,
                 pat,
                 min_grade,
+                excluded_patterns,
                 prefer_latest=not pat.strip().upper().startswith("ANY"),
             )
             for idx in cand:
@@ -278,6 +495,7 @@ def _match_group(
                 used_indices.union({idx for idx, _ in temp_used}),
                 alias,
                 min_grade,
+                excluded_patterns,
                 prefer_latest=not alias.strip().upper().startswith("ANY"),
             )
             if cand:
@@ -298,9 +516,7 @@ def _match_group(
 
 
 def audit_transcript(transcript: Transcript, requirements: List[Requirement], expected_major: str) -> List[RequirementResult]:
-    primary_major = transcript.metadata.get("Primary major", "").lower()
-    if expected_major.lower() not in primary_major:
-        raise ValueError(f"Transcript major '{primary_major}' does not match expected '{expected_major}'.")
+    # We no longer block audits on major mismatch; allow auditing any transcript against any major.
 
     def pattern_priority(pattern: str) -> Tuple[int, int]:
         pat = pattern.strip().upper()
@@ -328,13 +544,26 @@ def audit_transcript(transcript: Transcript, requirements: List[Requirement], ex
     all_courses: List[Course] = []
     for sem in transcript.semesters:
         all_courses.extend(sem.courses)
-    latest_index: Dict[str, int] = {}
+
+    # Handle repeats: if a course is marked as retaken (grade contains **), keep only the latest attempt.
+    # Otherwise, keep all occurrences (some courses are intentionally taken multiple times).
+    by_code: Dict[str, List[int]] = {}
     for idx, course in enumerate(all_courses):
-        latest_index[_normalized_code(course.code)] = idx
-    courses: List[Course] = [c for idx, c in enumerate(all_courses) if latest_index[_normalized_code(c.code)] == idx]
+        by_code.setdefault(_normalized_code(course.code), []).append(idx)
+
+    keep_indices: set[int] = set()
+    for code, idxs in by_code.items():
+        has_retake_flag = any("**" in (all_courses[i].grade or "") for i in idxs)
+        if has_retake_flag:
+            keep_indices.add(idxs[-1])
+        else:
+            keep_indices.update(idxs)
+
+    courses: List[Course] = [c for idx, c in enumerate(all_courses) if idx in keep_indices]
 
     remaining_credits = [c.credits for c in courses]
     used_indices: set = set()
+    reserved_indices: set = set()
     results: List[RequirementResult] = []
 
     for req in ordered_reqs:
@@ -362,11 +591,26 @@ def audit_transcript(transcript: Transcript, requirements: List[Requirement], ex
             ok, temp_used, creds, alt_note = _match_group(
                 courses,
                 remaining_credits,
-                used_indices,
+                used_indices.union(reserved_indices),
                 alt,
                 req.credits_need,
                 req.min_grade,
+                req.excepts,
             )
+            if ok and req.must_haves:
+                has_must = False
+                for idx, _ in temp_used:
+                    for must_pat in req.must_haves:
+                        if any(course_matches_pattern(courses[idx].code, alias) for alias in _pattern_aliases(must_pat)):
+                            has_must = True
+                            break
+                    if has_must:
+                        break
+                if not has_must:
+                    ok = False
+                    alt_note = "Missing must-have option"
+                    temp_used = []
+                    creds = 0.0
             if ok:
                 matched = True
                 best_used = temp_used
@@ -409,10 +653,39 @@ def audit_transcript(transcript: Transcript, requirements: List[Requirement], ex
             )
         )
 
+        # If a requirement has only a single explicit option, reserve matching courses for later rows.
+        if len(alternatives) == 1 and len(alternatives[0]) == 1:
+            pattern = alternatives[0][0].strip()
+            if pattern and "XX" not in pattern.upper() and not pattern.upper().startswith("ANY"):
+                aliases = _pattern_aliases(pattern)
+                for idx, course in enumerate(courses):
+                    if idx in used_indices or idx in reserved_indices:
+                        continue
+                    if is_non_applicable_grade(course.grade):
+                        continue
+                    if any(course_matches_pattern(course.code, alias) for alias in aliases):
+                        reserved_indices.add(idx)
+
     return results
 
 
-def write_audit_csv(results: Iterable[RequirementResult], path: Path) -> None:
+def _totals_row(summary: Dict[str, str] | None) -> Optional[Dict[str, object]]:
+    if not summary:
+        return None
+    return {
+        "course_code": "TOTALS",
+        "course_name": "",
+        "credits_required": summary.get("total_required", ""),
+        "min_grade": "",
+        "status": "",
+        "used_courses": "",
+        "credits_applied": summary.get("total_applied", ""),
+        "credits_remaining": summary.get("total_remaining", ""),
+        "note": f"Credits taken: {summary.get('total_taken', '')}",
+    }
+
+
+def write_audit_csv(results: Iterable[RequirementResult], path: Path, summary: Dict[str, str] | None = None) -> None:
     fieldnames = [
         "course_code",
         "course_name",
@@ -424,6 +697,7 @@ def write_audit_csv(results: Iterable[RequirementResult], path: Path) -> None:
         "credits_remaining",
         "note",
     ]
+    totals_row = _totals_row(summary)
     status_order = {"Satisfied": 0, "Pending": 1}
     ordered = sorted(
         enumerate(results),
@@ -446,9 +720,11 @@ def write_audit_csv(results: Iterable[RequirementResult], path: Path) -> None:
                     "note": res.note or res.requirement.comments,
                 }
             )
+        if totals_row:
+            writer.writerow(totals_row)
 
 
-def audit_results_to_csv_string(results: Iterable[RequirementResult]) -> str:
+def audit_results_to_csv_string(results: Iterable[RequirementResult], summary: Dict[str, str] | None = None) -> str:
     """Serialize audit results to a CSV string (same ordering as write_audit_csv)."""
     fieldnames = [
         "course_code",
@@ -466,6 +742,7 @@ def audit_results_to_csv_string(results: Iterable[RequirementResult]) -> str:
         enumerate(results),
         key=lambda pair: (status_order.get(pair[1].status, 99), pair[0]),
     )
+    totals_row = _totals_row(summary)
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
     writer.writeheader()
@@ -483,4 +760,6 @@ def audit_results_to_csv_string(results: Iterable[RequirementResult]) -> str:
                 "note": res.note or res.requirement.comments,
             }
         )
+    if totals_row:
+        writer.writerow(totals_row)
     return buf.getvalue()
